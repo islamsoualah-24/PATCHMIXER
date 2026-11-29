@@ -14,7 +14,7 @@ class ComplexFreqLinear(nn.Module):
         self.individual = individual
         self.channels = enc_in
         
-        self.dominance_freq = seq_len // 2 + 1
+        self.dominance_freq = seq_len // 4
         self.length_ratio = self.total_len / self.seq_len
 
         if self.individual:
