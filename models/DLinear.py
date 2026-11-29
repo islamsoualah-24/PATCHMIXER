@@ -1,8 +1,54 @@
 import torch
 import torch.nn as nn
+import torch.fft
+
 
 # ==========================================
-# 1. طبقة التقييس العكسي (RevIN)
+# 1. مكون التردد المركب (Complex Frequency Linear)
+# ==========================================
+class ComplexFreqLinear(nn.Module):
+    def __init__(self, seq_len, pred_len, enc_in, individual=False):
+        super(ComplexFreqLinear, self).__init__()
+        self.seq_len = seq_len
+        self.pred_len = pred_len
+        self.total_len = seq_len + pred_len
+        self.individual = individual
+        self.channels = enc_in
+
+        self.in_freq_dim = seq_len // 2 + 1
+        self.out_freq_dim = self.total_len // 2 + 1
+        self.length_ratio = self.total_len / self.seq_len
+
+        if self.individual:
+            self.freq_upsampler = nn.ModuleList([
+                nn.Linear(self.in_freq_dim, self.out_freq_dim).to(torch.cfloat)
+                for _ in range(self.channels)
+            ])
+        else:
+            self.freq_upsampler = nn.Linear(
+                self.in_freq_dim, self.out_freq_dim
+            ).to(torch.cfloat)
+
+    def forward(self, x):
+        # x: [Batch, channels, seq_len]
+        low_specx = torch.fft.rfft(x, dim=-1)
+
+        if self.individual:
+            low_specxy = torch.stack(
+                [self.freq_upsampler[i](low_specx[:, i, :]) for i in range(self.channels)],
+                dim=1
+            )
+        else:
+            low_specxy = self.freq_upsampler(low_specx)
+
+        low_xy = torch.fft.irfft(low_specxy, n=self.total_len, dim=-1)
+        low_xy = low_xy * self.length_ratio
+
+        return low_xy[:, :, -self.pred_len:]
+
+
+# ==========================================
+# 2. طبقة التقييس العكسي (RevIN)
 # ==========================================
 class RevIN(nn.Module):
     def __init__(self, num_features: int, eps=1e-5, affine=True):
@@ -28,53 +74,42 @@ class RevIN(nn.Module):
         self.affine_bias = nn.Parameter(torch.zeros(self.num_features))
 
     def _get_statistics(self, x):
-        dim2reduce = tuple(range(1, x.ndim - 1))
-        self.mean = torch.mean(x, dim=dim2reduce, keepdim=True).detach()
-        self.stdev = torch.sqrt(torch.var(x, dim=dim2reduce, keepdim=True, unbiased=False) + self.eps).detach()
+        self.mean = torch.mean(x, dim=1, keepdim=True).detach()
+        self.stdev = torch.sqrt(
+            torch.var(x, dim=1, keepdim=True, unbiased=False) + self.eps
+        ).detach()
 
     def _normalize(self, x):
-        x = x - self.mean
-        x = x / self.stdev
+        x = (x - self.mean) / self.stdev
         if self.affine:
-            x = x * self.affine_weight
-            x = x + self.affine_bias
+            x = x * self.affine_weight + self.affine_bias
         return x
 
     def _denormalize(self, x):
         if self.affine:
-            x = x - self.affine_bias
-            x = x / (self.affine_weight + self.eps * self.eps)
-        x = x * self.stdev
-        x = x + self.mean
+            x = (x - self.affine_bias) / (self.affine_weight + self.eps * self.eps)
+        x = x * self.stdev + self.mean
         return x
 
 
 # ==========================================
-# 2. مكون التفكيك (Series Decomposition)
+# 3. مكون التفكيك الزمني (Series Decomposition)
 # ==========================================
 class moving_avg(nn.Module):
-    """
-    حساب المتوسط المتحرك لاستخراج مكون الاتجاه (Trend)
-    """
     def __init__(self, kernel_size, stride):
         super(moving_avg, self).__init__()
         self.kernel_size = kernel_size
         self.avg = nn.AvgPool1d(kernel_size=kernel_size, stride=stride, padding=0)
 
     def forward(self, x):
-        # Padding للحفاظ على طول السلسلة
         front = x[:, 0:1, :].repeat(1, (self.kernel_size - 1) // 2, 1)
         end = x[:, -1:, :].repeat(1, (self.kernel_size - 1) // 2, 1)
         x = torch.cat([front, x, end], dim=1)
         x = self.avg(x.permute(0, 2, 1))
-        x = x.permute(0, 2, 1)
-        return x
+        return x.permute(0, 2, 1)
 
 
 class series_decomp(nn.Module):
-    """
-    تفكيك السلسلة الزمنية إلى: موسمية/دورية (Seasonal) واتجاه (Trend)
-    """
     def __init__(self, kernel_size):
         super(series_decomp, self).__init__()
         self.moving_avg = moving_avg(kernel_size, stride=1)
@@ -86,114 +121,43 @@ class series_decomp(nn.Module):
 
 
 # ==========================================
-# 3. كتلة رونج-كوتا (Channel-Mixing RK4) للدورية
-# ==========================================
-class ChannelODEFunc(nn.Module):
-    """
-    نمذجة التفاعل الديناميكي غير الخطي بين القنوات (المتغيرات)
-    """
-    def __init__(self, enc_in, hidden_dim=32, dropout=0.2):
-        super(ChannelODEFunc, self).__init__()
-        self.net = nn.Sequential(
-            nn.Linear(enc_in, hidden_dim),
-            nn.GELU(),
-            nn.Dropout(dropout),
-            nn.Linear(hidden_dim, enc_in)
-        )
-        # تهيئة صغيرة للطبقة الأخيرة لضمان بداية مستقرة للتكامل
-        nn.init.normal_(self.net[-1].weight, mean=0, std=0.01)
-        nn.init.constant_(self.net[-1].bias, val=0)
-
-    def forward(self, h):
-        return self.net(h)
-
-
-class ChannelRK4Block(nn.Module):
-    """
-    كتلة التكامل العددي بطريقة رونج-كوتا من الرتبة الرابعة (Fixed-step RK4)
-    """
-    def __init__(self, enc_in, hidden_dim=32, num_steps=4, dropout=0.2):
-        super(ChannelRK4Block, self).__init__()
-        self.ode_func = ChannelODEFunc(enc_in, hidden_dim, dropout)
-        self.num_steps = num_steps
-        self.dt = 1.0 / num_steps
-
-    def forward(self, x):
-        # x shape: [Batch, pred_len, enc_in]
-        h = x
-        for _ in range(self.num_steps):
-            k1 = self.ode_func(h)
-            k2 = self.ode_func(h + 0.5 * self.dt * k1)
-            k3 = self.ode_func(h + 0.5 * self.dt * k2)
-            k4 = self.ode_func(h + self.dt * k3)
-            h = h + (self.dt / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4)
-        return h
-
-
-# ==========================================
-# 4. النموذج الكامل (Seasonal-RK4 DLinear + RevIN)
+# 4. النموذج المدمج (Complex-Freq DLinear + RevIN)
 # ==========================================
 class Model(nn.Module):
     def __init__(self, configs):
         super(Model, self).__init__()
         self.seq_len = configs.seq_len
         self.pred_len = configs.pred_len
-        enc_in = configs.enc_in
+        self.enc_in = configs.enc_in
+        self.individual = getattr(configs, 'individual', False)
         kernel_size = 25
 
-        # معاملات اختيارية لكتلة RK4
-        rk4_hidden = getattr(configs, 'rk4_hidden', 32)
-        rk4_steps = getattr(configs, 'rk4_steps', 4)
-        rk4_dropout = getattr(configs, 'dropout', 0.2)
-
-        # 1. طبقة التقييس RevIN
-        self.revin = RevIN(num_features=enc_in)
-
-        # 2. طبقة التفكيك
+        self.revin = RevIN(num_features=self.enc_in)
         self.decomp = series_decomp(kernel_size)
 
-        # 3. الطبقات الخطية للتنبؤ الزمني
-        self.Linear_Seasonal = nn.Linear(self.seq_len, self.pred_len)
+        # مسار الاتجاه في المجال الزمني
         self.Linear_Trend = nn.Linear(self.seq_len, self.pred_len)
-
-        # تهيئة أوزان الطبقات الخطية
-        self.Linear_Seasonal.weight = nn.Parameter(
-            (1 / self.seq_len) * torch.ones([self.pred_len, self.seq_len])
-        )
         self.Linear_Trend.weight = nn.Parameter(
             (1 / self.seq_len) * torch.ones([self.pred_len, self.seq_len])
         )
 
-        # 4. كتلة RK4 مخصصة لصقل مكون الدورية عبر القنوات
-        self.channel_rk4 = ChannelRK4Block(
-            enc_in=enc_in,
-            hidden_dim=rk4_hidden,
-            num_steps=rk4_steps,
-            dropout=rk4_dropout
+        # مسار الموسمية في المجال الترددي المركب
+        self.Freq_Seasonal = ComplexFreqLinear(
+            self.seq_len, self.pred_len, self.enc_in, self.individual
         )
 
     def forward(self, x):
-        # x shape: [Batch, seq_len, channels]
-
-        # أ. التقييس
+        # x: [Batch, seq_len, channels]
         x = self.revin(x, 'norm')
 
-        # ب. التفكيك إلى دورية واتجاه
         seasonal_init, trend_init = self.decomp(x)
-
-        # ج. تبديل الأبعاد إلى [Batch, channels, seq_len]
         seasonal_init = seasonal_init.permute(0, 2, 1)
         trend_init = trend_init.permute(0, 2, 1)
 
-        # د. مسار الاتجاه (خطي بالكامل للحفاظ على الاستقرار)
-        trend_output = self.Linear_Trend(trend_init).permute(0, 2, 1)  # [Batch, pred_len, channels]
+        trend_output = self.Linear_Trend(trend_init)
+        seasonal_output = self.Freq_Seasonal(seasonal_init)
 
-        # هـ. مسار الدورية (تنبؤ خطي + صقل ديناميكي عبر القنوات باستخدام RK4)
-        seasonal_output = self.Linear_Seasonal(seasonal_init).permute(0, 2, 1)  # [Batch, pred_len, channels]
-        seasonal_output = self.channel_rk4(seasonal_output)
-
-        # و. دمج التنبؤات والتقييس العكسي
-        x_pred = seasonal_output + trend_output
+        x_pred = (seasonal_output + trend_output).permute(0, 2, 1)
         x_pred = self.revin(x_pred, 'denorm')
 
         return x_pred
