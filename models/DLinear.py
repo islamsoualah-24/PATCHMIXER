@@ -95,7 +95,7 @@ class Model(nn.Module):
             self.decomposition = series_decomp(kernel_size)
             self.num_components = 2
         elif self.decomp_type == 'modwt':
-            wavelet_level = getattr(configs, 'wavelet_level', 7)
+            wavelet_level = getattr(configs, 'wavelet_level', 2)
             self.decomposition = modwt_decomp(level=wavelet_level)
             self.num_components = wavelet_level + 1  # J details + 1 approximation
         else:
