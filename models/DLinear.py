@@ -124,21 +124,56 @@ class ResidualCorrectedReconstruction(nn.Module):
             nn.Linear(hidden_dim, pred_len)
         )
 
-        # Zero-init final layer so residual correction starts at 0 (exact sum)
         nn.init.zeros_(self.res_net[-1].weight)
         nn.init.zeros_(self.res_net[-1].bias)
 
     def forward(self, outputs, x):
-        # outputs: list of K tensors, each [Batch, Channel, Pred_Len]
         base_sum = torch.stack(outputs, dim=0).sum(dim=0)  # [Batch, Channel, Pred_Len]
 
-        # Concatenate component forecasts and input window along feature dimension
         concat_forecasts = torch.cat(outputs, dim=-1)      # [Batch, Channel, K * Pred_Len]
         x_perm = x.permute(0, 2, 1)                        # [Batch, Channel, Seq_Len]
         res_input = torch.cat([concat_forecasts, x_perm], dim=-1)
 
         correction = self.res_net(res_input)               # [Batch, Channel, Pred_Len]
         return base_sum + correction
+
+
+class CovarianceAwareReconstruction(nn.Module):
+    """
+    Covariance-aware optimal reconstruction (Bates-Granger minimum-variance combination):
+    Sigma = L @ L^T + eps * I  (Symmetric Positive-Definite error covariance)
+    w* = K * (Sigma^{-1} 1) / (1^T Sigma^{-1} 1)
+    Y_hat = sum_k (w*_k * Y_hat_k)
+    """
+    def __init__(self, num_components, eps=1e-4):
+        super(CovarianceAwareReconstruction, self).__init__()
+        self.num_components = num_components
+        self.eps = eps
+        # Lower-triangular Cholesky factor initialized as Identity (starts as exact summation)
+        self.L_raw = nn.Parameter(torch.eye(num_components))
+        self.register_buffer('ones', torch.ones(num_components, 1))
+        self.register_buffer('eye', torch.eye(num_components))
+
+    def get_weights(self):
+        # Enforce lower-triangular structure with strictly positive diagonal
+        L = torch.tril(self.L_raw)
+        diag = F.softplus(torch.diag(self.L_raw)) + self.eps
+        L = L - torch.diag(torch.diag(L)) + torch.diag(diag)
+
+        # SPD error covariance matrix: Sigma = L L^T + eps I
+        sigma = torch.matmul(L, L.transpose(-1, -2)) + self.eps * self.eye
+
+        # Solve Sigma * u = 1 stably
+        u = torch.linalg.solve(sigma, self.ones)  # [K, 1]
+        w = self.num_components * u / (torch.matmul(self.ones.t(), u) + self.eps)
+        return w  # [K, 1]
+
+    def forward(self, outputs):
+        # outputs: list of K tensors, each of shape [Batch, Channel, Pred_Len]
+        w = self.get_weights().view(self.num_components, 1, 1, 1)
+        stacked = torch.stack(outputs, dim=0)  # [K, Batch, Channel, Pred_Len]
+        reconstructed = (stacked * w).sum(dim=0)
+        return reconstructed
 
 
 class Model(nn.Module):
@@ -179,7 +214,7 @@ class Model(nn.Module):
             ])
 
         # 3. Reconstruction selection
-        self.recon_type = getattr(configs, 'recon_type', 'residual_corrected')
+        self.recon_type = getattr(configs, 'recon_type', 'covariance_aware')
 
         if self.recon_type == 'sum':
             self.reconstruction = None
@@ -194,6 +229,8 @@ class Model(nn.Module):
                 self.seq_len, self.pred_len, self.num_components,
                 hidden_dim=res_hidden_dim, dropout=dropout
             )
+        elif self.recon_type == 'covariance_aware':
+            self.reconstruction = CovarianceAwareReconstruction(self.num_components)
         else:
             raise ValueError(f"Unknown recon_type: {self.recon_type}")
 
