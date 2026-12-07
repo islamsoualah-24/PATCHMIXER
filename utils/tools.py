@@ -132,7 +132,7 @@ def visual(true, preds=None, history=None, name='./pic/test.png'):
     if preds is not None:
         sample_mse = np.mean((true - preds) ** 2)
         sample_mae = np.mean(np.abs(true - preds))
-        plt.title(f'Time Series Forecast (MSE: {sample_mse:.4f} | MAE: {sample_mae:.4f})', fontsize=12, fontweight='bold', pad=10)
+        plt.title(f'', fontsize=12, fontweight='bold', pad=10)
     else:
         plt.title('Time Series Forecast', fontsize=12, fontweight='bold', pad=10)
 
