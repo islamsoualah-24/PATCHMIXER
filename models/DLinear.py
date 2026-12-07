@@ -69,6 +69,65 @@ class modwt_decomp(nn.Module):
         return components
 
 
+class AdaptiveMultiScaleDecomp(nn.Module):
+    """
+    Adaptive Multi-Scale Decomposition:
+    - Applies a bank of learnable multi-scale depthwise filters.
+    - Adapts scale weights dynamically per input window X via Softmax gating.
+    - Guarantees exact additive reconstruction: sum(components) == X.
+    Returns (M + 1) components: [Scale_1, ..., Scale_M, HighFreq_Residual]
+    """
+    def __init__(self, seq_len, scales=(5, 13, 25, 49), hidden_dim=32):
+        super(AdaptiveMultiScaleDecomp, self).__init__()
+        # Ensure valid odd kernel sizes <= seq_len
+        valid_scales = []
+        for k in scales:
+            k_clamped = min(k, seq_len if seq_len % 2 == 1 else seq_len - 1)
+            if k_clamped >= 3 and k_clamped not in valid_scales:
+                valid_scales.append(k_clamped)
+        self.scales = valid_scales
+        self.num_scales = len(self.scales)
+
+        # Learnable 1D kernels initialized as uniform moving averages
+        self.filters = nn.ParameterList([
+            nn.Parameter(torch.ones(1, 1, k) / float(k))
+            for k in self.scales
+        ])
+
+        # Input-conditioned scale selection gate (Channel-Independent)
+        self.scale_gate = nn.Sequential(
+            nn.Linear(seq_len, hidden_dim),
+            nn.GELU(),
+            nn.Linear(hidden_dim, self.num_scales)
+        )
+
+    def forward(self, x):
+        # x: [Batch, Seq_Len, Channel]
+        B, L, C = x.shape
+        x_perm = x.permute(0, 2, 1)  # [Batch, Channel, Seq_Len]
+
+        # Dynamic scale weights per sample and channel: [Batch, Channel, M]
+        scale_weights = F.softmax(self.scale_gate(x_perm), dim=-1)
+
+        components = []
+        for m, k in enumerate(self.scales):
+            pad = (k - 1) // 2
+            x_padded = F.pad(x_perm, (pad, pad), mode='replicate')
+            kernel = self.filters[m].expand(C, 1, k)
+
+            filtered = F.conv1d(x_padded, kernel, groups=C)  # [Batch, Channel, Seq_Len]
+            w_m = scale_weights[:, :, m].unsqueeze(-1)       # [Batch, Channel, 1]
+
+            comp_m = (filtered * w_m).permute(0, 2, 1)       # [Batch, Seq_Len, Channel]
+            components.append(comp_m)
+
+        # High-frequency residual ensures sum(components) == x identically
+        residual = x - torch.stack(components, dim=0).sum(dim=0)
+        components.append(residual)
+
+        return components
+
+
 class HorizonWeightedReconstruction(nn.Module):
     """
     Horizon-dependent weighted reconstruction:
@@ -149,27 +208,21 @@ class CovarianceAwareReconstruction(nn.Module):
         super(CovarianceAwareReconstruction, self).__init__()
         self.num_components = num_components
         self.eps = eps
-        # Lower-triangular Cholesky factor initialized as Identity (starts as exact summation)
         self.L_raw = nn.Parameter(torch.eye(num_components))
         self.register_buffer('ones', torch.ones(num_components, 1))
         self.register_buffer('eye', torch.eye(num_components))
 
     def get_weights(self):
-        # Enforce lower-triangular structure with strictly positive diagonal
         L = torch.tril(self.L_raw)
         diag = F.softplus(torch.diag(self.L_raw)) + self.eps
         L = L - torch.diag(torch.diag(L)) + torch.diag(diag)
 
-        # SPD error covariance matrix: Sigma = L L^T + eps I
         sigma = torch.matmul(L, L.transpose(-1, -2)) + self.eps * self.eye
-
-        # Solve Sigma * u = 1 stably
         u = torch.linalg.solve(sigma, self.ones)  # [K, 1]
         w = self.num_components * u / (torch.matmul(self.ones.t(), u) + self.eps)
         return w  # [K, 1]
 
     def forward(self, outputs):
-        # outputs: list of K tensors, each of shape [Batch, Channel, Pred_Len]
         w = self.get_weights().view(self.num_components, 1, 1, 1)
         stacked = torch.stack(outputs, dim=0)  # [K, Batch, Channel, Pred_Len]
         reconstructed = (stacked * w).sum(dim=0)
@@ -188,7 +241,7 @@ class Model(nn.Module):
         self.channels = configs.enc_in
 
         # 1. Decomposition selection
-        self.decomp_type = getattr(configs, 'decomp_type', 'modwt')
+        self.decomp_type = getattr(configs, 'decomp_type', 'adaptive_multiscale')
 
         if self.decomp_type == 'moving_avg':
             kernel_size = getattr(configs, 'moving_avg', 25)
@@ -198,6 +251,10 @@ class Model(nn.Module):
             wavelet_level = getattr(configs, 'wavelet_level', 3)
             self.decomposition = modwt_decomp(level=wavelet_level)
             self.num_components = wavelet_level + 1
+        elif self.decomp_type == 'adaptive_multiscale':
+            scales = getattr(configs, 'decomp_scales', [5, 13, 25, 49])
+            self.decomposition = AdaptiveMultiScaleDecomp(self.seq_len, scales=scales)
+            self.num_components = self.decomposition.num_scales + 1
         else:
             raise ValueError(f"Unknown decomp_type: {self.decomp_type}")
 
@@ -214,7 +271,7 @@ class Model(nn.Module):
             ])
 
         # 3. Reconstruction selection
-        self.recon_type = getattr(configs, 'recon_type', 'covariance_aware')
+        self.recon_type = getattr(configs, 'recon_type', 'sum')
 
         if self.recon_type == 'sum':
             self.reconstruction = None
