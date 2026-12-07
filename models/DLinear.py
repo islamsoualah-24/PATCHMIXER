@@ -76,13 +76,42 @@ class HorizonWeightedReconstruction(nn.Module):
     """
     def __init__(self, num_components, pred_len):
         super(HorizonWeightedReconstruction, self).__init__()
-        # Shape: [K, 1, 1, pred_len] initialized to 1.0 (starts as exact summation)
         self.weights = nn.Parameter(torch.ones(num_components, 1, 1, pred_len))
 
     def forward(self, outputs):
-        # outputs: list of K tensors, each of shape [Batch, Channel, Pred_Len]
         stacked = torch.stack(outputs, dim=0)  # [K, Batch, Channel, Pred_Len]
-        reconstructed = (stacked * self.weights).sum(dim=0)  # [Batch, Channel, Pred_Len]
+        reconstructed = (stacked * self.weights).sum(dim=0)
+        return reconstructed
+
+
+class AdaptiveGatedReconstruction(nn.Module):
+    """
+    Adaptive gated reconstruction conditioned on the input lookback window X:
+    alpha(X) = K * Softmax(W_g X + b_g)
+    Y_hat = sum_k (alpha_k(X) * Y_hat_k)
+    """
+    def __init__(self, seq_len, num_components):
+        super(AdaptiveGatedReconstruction, self).__init__()
+        self.num_components = num_components
+        self.gate = nn.Linear(seq_len, num_components)
+
+        # Zero-init ensures K * Softmax(0) = 1.0 at step 0 (starts as exact summation)
+        nn.init.zeros_(self.gate.weight)
+        nn.init.zeros_(self.gate.bias)
+
+    def forward(self, outputs, x):
+        # x: [Batch, Seq_Len, Channel] -> [Batch, Channel, Seq_Len]
+        x_perm = x.permute(0, 2, 1)
+
+        # Compute sample- and channel-specific weights: [Batch, Channel, K]
+        logits = self.gate(x_perm)
+        alpha = self.num_components * F.softmax(logits, dim=-1)
+
+        # Reshape alpha to [K, Batch, Channel, 1] to broadcast across Pred_Len
+        alpha = alpha.permute(2, 0, 1).unsqueeze(-1)
+
+        stacked = torch.stack(outputs, dim=0)  # [K, Batch, Channel, Pred_Len]
+        reconstructed = (stacked * alpha).sum(dim=0)  # [Batch, Channel, Pred_Len]
         return reconstructed
 
 
@@ -124,12 +153,14 @@ class Model(nn.Module):
             ])
 
         # 3. Reconstruction selection
-        self.recon_type = getattr(configs, 'recon_type', 'horizon_weighted')
+        self.recon_type = getattr(configs, 'recon_type', 'adaptive_gated')
 
         if self.recon_type == 'sum':
             self.reconstruction = None
         elif self.recon_type == 'horizon_weighted':
             self.reconstruction = HorizonWeightedReconstruction(self.num_components, self.pred_len)
+        elif self.recon_type == 'adaptive_gated':
+            self.reconstruction = AdaptiveGatedReconstruction(self.seq_len, self.num_components)
         else:
             raise ValueError(f"Unknown recon_type: {self.recon_type}")
 
@@ -154,8 +185,10 @@ class Model(nn.Module):
 
         # Reconstruction step
         if self.recon_type == 'sum':
-            x = torch.stack(outputs, dim=0).sum(dim=0)
+            out_final = torch.stack(outputs, dim=0).sum(dim=0)
+        elif self.recon_type == 'adaptive_gated':
+            out_final = self.reconstruction(outputs, x)
         else:
-            x = self.reconstruction(outputs)
+            out_final = self.reconstruction(outputs)
 
-        return x.permute(0, 2, 1)  # [Batch, Output length, Channel]
+        return out_final.permute(0, 2, 1)  # [Batch, Output length, Channel]
