@@ -88,16 +88,67 @@ class StandardScaler():
         return (data * self.std) + self.mean
 
 
-def visual(true, preds=None, name='./pic/test.pdf'):
+import matplotlib.pyplot as plt
+import numpy as np
+
+def visual(true, preds=None, history=None, name='./pic/test.png'):
     """
-    Results visualization
+    رسم احترافي للسلاسل الزمنية مع التاريخ، التنبؤ، وتظليل الخطأ
     """
-    plt.figure()
-    plt.plot(true, label='GroundTruth', linewidth=2)
+    plt.figure(figsize=(10, 4.5), dpi=300)
+    
+    # إعداد المحور السيني (الزمن)
+    if history is not None:
+        hist_len = len(history)
+        pred_len = len(true)
+        x_hist = np.arange(0, hist_len)
+        x_pred = np.arange(hist_len, hist_len + pred_len)
+        
+        # رسم البيانات التاريخية (المدخلات)
+        plt.plot(x_hist, history, label='History (Input)', color='#7f8c8d', linewidth=1.8)
+        
+        # ربط آخر نقطة في التاريخ بأول نقطة في الحقيقة والتنبؤ لمنع الانقطاع البصري
+        x_true_conn = np.concatenate([[hist_len - 1], x_pred])
+        y_true_conn = np.concatenate([[history[-1]], true])
+        plt.plot(x_true_conn, y_true_conn, label='Ground Truth', color='#2980b9', linewidth=2.0)
+        
+        if preds is not None:
+            y_pred_conn = np.concatenate([[history[-1]], preds])
+            plt.plot(x_true_conn, y_pred_conn, label='Prediction', color='#e74c3c', linestyle='--', linewidth=2.0)
+            # تظليل منطقة الخطأ بين الحقيقة والتنبؤ
+            plt.fill_between(x_pred, true, preds, color='#e74c3c', alpha=0.15, label='Error Area')
+            
+        # خط عمودي يفصل بين الماضي والمستقبل
+        plt.axvline(x=hist_len - 1, color='#2c3e50', linestyle=':', linewidth=1.5, alpha=0.8)
+        plt.text(hist_len - 1, plt.ylim()[1], ' Forecast Start', verticalalignment='top', fontsize=9, color='#2c3e50')
+    else:
+        x_pred = np.arange(len(true))
+        plt.plot(x_pred, true, label='Ground Truth', color='#2980b9', linewidth=2.0)
+        if preds is not None:
+            plt.plot(x_pred, preds, label='Prediction', color='#e74c3c', linestyle='--', linewidth=2.0)
+            plt.fill_between(x_pred, true, preds, color='#e74c3c', alpha=0.15, label='Error Area')
+
+    # حساب وعرض دقة هذه العينة تحديداً داخل الرسم
     if preds is not None:
-        plt.plot(preds, label='Prediction', linewidth=2)
-    plt.legend()
-    plt.savefig(name, bbox_inches='tight')
+        sample_mse = np.mean((true - preds) ** 2)
+        sample_mae = np.mean(np.abs(true - preds))
+        plt.title(f'Time Series Forecast (MSE: {sample_mse:.4f} | MAE: {sample_mae:.4f})', fontsize=12, fontweight='bold', pad=10)
+    else:
+        plt.title('Time Series Forecast', fontsize=12, fontweight='bold', pad=10)
+
+    plt.xlabel('Time Steps', fontsize=10)
+    plt.ylabel('Value', fontsize=10)
+    plt.grid(True, linestyle='--', alpha=0.4)
+    plt.legend(loc='best', frameon=True, facecolor='white', framealpha=0.9, fontsize=9)
+    
+    # إزالة الحواف العلوية واليمنى لمظهر أنظف
+    ax = plt.gca()
+    ax.spines['top'].set_visible(False)
+    ax.spines['right'].set_visible(False)
+
+    plt.tight_layout()
+    plt.savefig(name, bbox_inches='tight', dpi=300)
+    plt.close() # مهم جداً لمنع تسرب الذاكرة (Memory Leak) أثناء الاختبار
 
 def test_params_flop(model,x_shape):
     """
