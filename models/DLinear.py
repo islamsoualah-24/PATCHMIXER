@@ -95,24 +95,50 @@ class AdaptiveGatedReconstruction(nn.Module):
         self.num_components = num_components
         self.gate = nn.Linear(seq_len, num_components)
 
-        # Zero-init ensures K * Softmax(0) = 1.0 at step 0 (starts as exact summation)
         nn.init.zeros_(self.gate.weight)
         nn.init.zeros_(self.gate.bias)
 
     def forward(self, outputs, x):
-        # x: [Batch, Seq_Len, Channel] -> [Batch, Channel, Seq_Len]
-        x_perm = x.permute(0, 2, 1)
-
-        # Compute sample- and channel-specific weights: [Batch, Channel, K]
+        x_perm = x.permute(0, 2, 1)  # [Batch, Channel, Seq_Len]
         logits = self.gate(x_perm)
         alpha = self.num_components * F.softmax(logits, dim=-1)
-
-        # Reshape alpha to [K, Batch, Channel, 1] to broadcast across Pred_Len
-        alpha = alpha.permute(2, 0, 1).unsqueeze(-1)
+        alpha = alpha.permute(2, 0, 1).unsqueeze(-1)  # [K, Batch, Channel, 1]
 
         stacked = torch.stack(outputs, dim=0)  # [K, Batch, Channel, Pred_Len]
-        reconstructed = (stacked * alpha).sum(dim=0)  # [Batch, Channel, Pred_Len]
+        reconstructed = (stacked * alpha).sum(dim=0)
         return reconstructed
+
+
+class ResidualCorrectedReconstruction(nn.Module):
+    """
+    Residual-corrected reconstruction:
+    Y_hat = sum_k(Y_hat_k) + f_res(Y_hat_1, ..., Y_hat_K, X)
+    """
+    def __init__(self, seq_len, pred_len, num_components, hidden_dim=64, dropout=0.1):
+        super(ResidualCorrectedReconstruction, self).__init__()
+        in_features = seq_len + (num_components * pred_len)
+        self.res_net = nn.Sequential(
+            nn.Linear(in_features, hidden_dim),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(hidden_dim, pred_len)
+        )
+
+        # Zero-init final layer so residual correction starts at 0 (exact sum)
+        nn.init.zeros_(self.res_net[-1].weight)
+        nn.init.zeros_(self.res_net[-1].bias)
+
+    def forward(self, outputs, x):
+        # outputs: list of K tensors, each [Batch, Channel, Pred_Len]
+        base_sum = torch.stack(outputs, dim=0).sum(dim=0)  # [Batch, Channel, Pred_Len]
+
+        # Concatenate component forecasts and input window along feature dimension
+        concat_forecasts = torch.cat(outputs, dim=-1)      # [Batch, Channel, K * Pred_Len]
+        x_perm = x.permute(0, 2, 1)                        # [Batch, Channel, Seq_Len]
+        res_input = torch.cat([concat_forecasts, x_perm], dim=-1)
+
+        correction = self.res_net(res_input)               # [Batch, Channel, Pred_Len]
+        return base_sum + correction
 
 
 class Model(nn.Module):
@@ -153,7 +179,7 @@ class Model(nn.Module):
             ])
 
         # 3. Reconstruction selection
-        self.recon_type = getattr(configs, 'recon_type', 'adaptive_gated')
+        self.recon_type = getattr(configs, 'recon_type', 'residual_corrected')
 
         if self.recon_type == 'sum':
             self.reconstruction = None
@@ -161,6 +187,13 @@ class Model(nn.Module):
             self.reconstruction = HorizonWeightedReconstruction(self.num_components, self.pred_len)
         elif self.recon_type == 'adaptive_gated':
             self.reconstruction = AdaptiveGatedReconstruction(self.seq_len, self.num_components)
+        elif self.recon_type == 'residual_corrected':
+            res_hidden_dim = getattr(configs, 'res_hidden_dim', 64)
+            dropout = getattr(configs, 'dropout', 0.1)
+            self.reconstruction = ResidualCorrectedReconstruction(
+                self.seq_len, self.pred_len, self.num_components,
+                hidden_dim=res_hidden_dim, dropout=dropout
+            )
         else:
             raise ValueError(f"Unknown recon_type: {self.recon_type}")
 
@@ -186,7 +219,7 @@ class Model(nn.Module):
         # Reconstruction step
         if self.recon_type == 'sum':
             out_final = torch.stack(outputs, dim=0).sum(dim=0)
-        elif self.recon_type == 'adaptive_gated':
+        elif self.recon_type in ('adaptive_gated', 'residual_corrected'):
             out_final = self.reconstruction(outputs, x)
         else:
             out_final = self.reconstruction(outputs)
