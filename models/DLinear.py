@@ -38,8 +38,7 @@ class series_decomp(nn.Module):
 
 class modwt_decomp(nn.Module):
     """
-    Fixed-filter Causal Haar MODWT.
-    Supports any level J (e.g., J in {3, 4, 5, 6, 7}).
+    Maximal Overlap Discrete Wavelet Transform (MODWT) using Haar filters.
     Returns a list of (level + 1) components: [D_1, D_2, ..., D_J, A_J]
     """
     def __init__(self, level=3):
@@ -70,140 +69,90 @@ class modwt_decomp(nn.Module):
         return components
 
 
-class AdaptiveMODWTDecomp(nn.Module):
+class SharedLowRankHorizonProjection(nn.Module):
     """
-    Adaptive Causal Lossless MODWT supporting:
-      1) Learnable wavelet filters (generalized causal Haar / M-tap filters)
-      2) Learnable scale-selection across candidate depths J in [min_level, max_level]
-         - scale_select_mode='none': standard fixed max_level output
-         - scale_select_mode='global': dataset-level learnable depth probabilities
-         - scale_select_mode='dynamic': input-conditioned (energy-based) depth probabilities
-    Guarantees exact lossless reconstruction: sum(components) == x.
+    Shared Low-Rank Horizon Projection for multi-scale components.
+    Modes:
+      - share_encoder=False ('shared_low_rank'):
+          Band-specific temporal encoders A_k (L -> r) + Shared horizon basis U (r -> H).
+          Each band projects into a shared r-dim horizon subspace, making subsequent
+          horizon-dependent weighting Gamma mathematically non-redundant for r < H.
+      - share_encoder=True ('fully_shared_low_rank'):
+          Both temporal encoder V (L -> r) and horizon basis U (r -> H) are shared across bands.
     """
     def __init__(
         self,
-        max_level=7,
-        min_level=3,
-        learnable_wavelet=False,
-        wavelet_kernel_size=2,
-        scale_select_mode='global',
-        temperature=1.0,
+        num_components,
+        seq_len,
+        pred_len,
+        rank=32,
+        individual=False,
+        channels=1,
+        share_encoder=False,
+        dropout=0.0,
     ):
-        super(AdaptiveMODWTDecomp, self).__init__()
-        assert 1 <= min_level <= max_level, "Must satisfy 1 <= min_level <= max_level"
-        assert wavelet_kernel_size >= 2, "wavelet_kernel_size must be >= 2"
-        assert scale_select_mode in ('none', 'global', 'dynamic')
+        super(SharedLowRankHorizonProjection, self).__init__()
+        assert rank > 0, "low_rank must be a positive integer"
 
-        self.max_level = max_level
-        self.min_level = min_level
-        self.learnable_wavelet = learnable_wavelet
-        self.kernel_size = wavelet_kernel_size
-        self.scale_select_mode = scale_select_mode
-        self.temperature = temperature
-        self.num_candidates = max_level - min_level + 1
+        self.num_components = num_components
+        self.seq_len = seq_len
+        self.pred_len = pred_len
+        self.rank = rank
+        self.individual = individual
+        self.channels = channels
+        self.share_encoder = share_encoder
+        self.dropout = nn.Dropout(dropout) if dropout > 0.0 else nn.Identity()
 
-        # Identity causal tap [0, ..., 0, 1] ensuring g_j + h_j = e_{M-1}
-        identity = torch.zeros(wavelet_kernel_size)
-        identity[-1] = 1.0
-        self.register_buffer('identity_filter', identity)
-
-        if self.learnable_wavelet:
-            # Initialize so softmax(low_logits) starts at exact Haar [..., 0.5, 0.5]
-            init_logits = torch.full((max_level, wavelet_kernel_size), -10.0)
-            init_logits[:, -2:] = 0.0
-            self.low_logits = nn.Parameter(init_logits)
+        if self.individual:
+            # Shared horizon decoder U per channel across all K wavelet components
+            self.shared_horizon = nn.ModuleList([
+                nn.Linear(rank, pred_len, bias=True) for _ in range(channels)
+            ])
+            if self.share_encoder:
+                self.shared_encoder = nn.ModuleList([
+                    nn.Linear(seq_len, rank, bias=False) for _ in range(channels)
+                ])
+            else:
+                self.encoders = nn.ModuleList([
+                    nn.ModuleList([nn.Linear(seq_len, rank, bias=False) for _ in range(channels)])
+                    for _ in range(num_components)
+                ])
         else:
-            self.register_buffer('low_filter', torch.tensor([0.5, 0.5]).view(1, 1, 2))
-            self.register_buffer('high_filter', torch.tensor([-0.5, 0.5]).view(1, 1, 2))
+            # Channel-shared, component-shared horizon decoder U: [r -> H]
+            self.shared_horizon = nn.Linear(rank, pred_len, bias=True)
+            if self.share_encoder:
+                self.shared_encoder = nn.Linear(seq_len, rank, bias=False)
+            else:
+                self.encoders = nn.ModuleList([
+                    nn.Linear(seq_len, rank, bias=False) for _ in range(num_components)
+                ])
 
-        if self.scale_select_mode == 'global':
-            self.depth_logits = nn.Parameter(torch.zeros(self.num_candidates))
-        elif self.scale_select_mode == 'dynamic':
-            # Lightweight energy-to-depth gate operating per channel
-            self.scale_gate = nn.Sequential(
-                nn.Linear(max_level + 1, max_level + 1),
-                nn.GELU(),
-                nn.Linear(max_level + 1, self.num_candidates),
-            )
-            # Zero-init final layer so initial depth distribution is uniform
-            nn.init.zeros_(self.scale_gate[-1].weight)
-            nn.init.zeros_(self.scale_gate[-1].bias)
-
-    def _get_level_filters(self, j, C):
-        if self.learnable_wavelet:
-            low_1d = F.softmax(self.low_logits[j], dim=-1)          # [M]
-            high_1d = self.identity_filter - low_1d                 # [M]
-            low_w = low_1d.view(1, 1, self.kernel_size).expand(C, 1, self.kernel_size)
-            high_w = high_1d.view(1, 1, self.kernel_size).expand(C, 1, self.kernel_size)
-            k_size = self.kernel_size
-        else:
-            low_w = self.low_filter.expand(C, 1, 2)
-            high_w = self.high_filter.expand(C, 1, 2)
-            k_size = 2
-        return low_w, high_w, k_size
-
-    def get_depth_probabilities(self):
-        """Helper to inspect learned global depth distribution for analysis/plots."""
-        if self.scale_select_mode != 'global':
-            return None
-        return F.softmax(self.depth_logits / self.temperature, dim=0).detach()
-
-    def forward(self, x):
-        # x: [B, L, C]
-        B, L, C = x.shape
-        v = x.permute(0, 2, 1)  # [B, C, L]
-
-        details = []
-        approx_list = []
-
-        for j in range(self.max_level):
-            dilation = 2 ** j
-            low_w, high_w, k_size = self._get_level_filters(j, C)
-            pad_left = (k_size - 1) * dilation
-            v_padded = F.pad(v, (pad_left, 0), mode='replicate')
-
-            w_j = F.conv1d(v_padded, high_w, dilation=dilation, groups=C)
-            v_j = F.conv1d(v_padded, low_w, dilation=dilation, groups=C)
-
-            details.append(w_j.permute(0, 2, 1))       # [B, L, C]
-            approx_list.append(v_j.permute(0, 2, 1))   # [B, L, C]
-            v = v_j
-
-        if self.scale_select_mode == 'none':
-            return details + [approx_list[-1]]
-
-        # Compute depth probabilities over J in [min_level, ..., max_level]
-        if self.scale_select_mode == 'global':
-            # Shape: [1, 1, 1, num_candidates]
-            probs = F.softmax(self.depth_logits / self.temperature, dim=0).view(1, 1, 1, -1)
-        else:
-            # Dynamic per-window, per-channel spectral energy descriptors: [B, C, max_level + 1]
-            band_stack = torch.stack(details + [approx_list[-1]], dim=-1)  # [B, L, C, K]
-            band_energy = band_stack.abs().mean(dim=1)                     # [B, C, K]
-            logits = self.scale_gate(band_energy) / self.temperature       # [B, C, num_candidates]
-            probs = F.softmax(logits, dim=-1).unsqueeze(1)                 # [B, 1, C, num_candidates]
-
-        # Survival weights S_j = sum_{m >= j} pi_m for j in [min_level, max_level]
-        tail_probs = torch.flip(
-            torch.cumsum(torch.flip(probs, dims=[-1]), dim=-1),
-            dims=[-1]
-        )
-
-        # Gate details beyond min_level while keeping exact lossless sum
-        components = []
-        for j in range(1, self.max_level + 1):
-            d_j = details[j - 1]
-            if j > self.min_level:
-                s_j = tail_probs[..., j - self.min_level]  # [1/B, 1, 1/C]
-                d_j = d_j * s_j
-            components.append(d_j)
-
-        # Adaptive approximation: A_adapt = sum_{m=min_level}^{max_level} pi_m * A_m
-        cand_approx = torch.stack(approx_list[self.min_level - 1:], dim=-1)  # [B, L, C, num_candidates]
-        a_adaptive = (cand_approx * probs).sum(dim=-1)                       # [B, L, C]
-        components.append(a_adaptive)
-
-        return components
+    def forward(self, components):
+        """
+        Args:
+            components: list of K tensors, each of shape [B, L, C]
+        Returns:
+            outputs: list of K tensors, each of shape [B, C, H]
+        """
+        outputs = []
+        for k, comp in enumerate(components):
+            comp_t = comp.permute(0, 2, 1)  # [B, C, L]
+            if self.individual:
+                out = torch.zeros(
+                    [comp_t.size(0), comp_t.size(1), self.pred_len],
+                    dtype=comp_t.dtype,
+                    device=comp_t.device
+                )
+                for i in range(self.channels):
+                    enc = self.shared_encoder[i] if self.share_encoder else self.encoders[k][i]
+                    z_i = self.dropout(enc(comp_t[:, i, :]))       # [B, r]
+                    out[:, i, :] = self.shared_horizon[i](z_i)     # [B, H]
+            else:
+                enc = self.shared_encoder if self.share_encoder else self.encoders[k]
+                z = self.dropout(enc(comp_t))                      # [B, C, r]
+                out = self.shared_horizon(z)                       # [B, C, H]
+            outputs.append(out)
+        return outputs
 
 
 class HorizonWeightedReconstruction(nn.Module):
@@ -213,9 +162,11 @@ class HorizonWeightedReconstruction(nn.Module):
     """
     def __init__(self, num_components, pred_len):
         super(HorizonWeightedReconstruction, self).__init__()
+        # Shape: [K, 1, 1, pred_len] initialized to 1.0 (starts as exact summation)
         self.weights = nn.Parameter(torch.ones(num_components, 1, 1, pred_len))
 
     def forward(self, outputs):
+        # outputs: list of K tensors, each of shape [Batch, Channel, Pred_Len]
         stacked = torch.stack(outputs, dim=0)  # [K, Batch, Channel, Pred_Len]
         reconstructed = (stacked * self.weights).sum(dim=0)  # [Batch, Channel, Pred_Len]
         return reconstructed
@@ -223,7 +174,7 @@ class HorizonWeightedReconstruction(nn.Module):
 
 class Model(nn.Module):
     """
-    HAWL (Horizon-Aware Wavelet Linear) with modular Decomposition and Reconstruction
+    HAWL (Horizon-Aware Wavelet Linear) with modular Decomposition, Projection, and Reconstruction
     """
     def __init__(self, configs):
         super(Model, self).__init__()
@@ -233,7 +184,7 @@ class Model(nn.Module):
         self.channels = configs.enc_in
 
         # 1. Decomposition selection
-        self.decomp_type = getattr(configs, 'decomp_type', 'adaptive_modwt')
+        self.decomp_type = getattr(configs, 'decomp_type', 'modwt')
 
         if self.decomp_type == 'moving_avg':
             kernel_size = getattr(configs, 'moving_avg', 25)
@@ -243,37 +194,38 @@ class Model(nn.Module):
             wavelet_level = getattr(configs, 'wavelet_level', 3)
             self.decomposition = modwt_decomp(level=wavelet_level)
             self.num_components = wavelet_level + 1
-        elif self.decomp_type == 'adaptive_modwt':
-            max_level = getattr(configs, 'wavelet_level', 7)
-            min_level = getattr(configs, 'min_wavelet_level', 3)
-            learnable_wavelet = getattr(configs, 'learnable_wavelet', False)
-            wavelet_kernel_size = getattr(configs, 'wavelet_kernel_size', 2)
-            scale_select_mode = getattr(configs, 'scale_select_mode', 'global')
-            temperature = getattr(configs, 'scale_temperature', 1.0)
-
-            self.decomposition = AdaptiveMODWTDecomp(
-                max_level=max_level,
-                min_level=min_level,
-                learnable_wavelet=learnable_wavelet,
-                wavelet_kernel_size=wavelet_kernel_size,
-                scale_select_mode=scale_select_mode,
-                temperature=temperature,
-            )
-            self.num_components = max_level + 1
         else:
             raise ValueError(f"Unknown decomp_type: {self.decomp_type}")
 
-        # 2. Linear projection heads per component
-        if self.individual:
-            self.Linear_Components = nn.ModuleList([
-                nn.ModuleList([nn.Linear(self.seq_len, self.pred_len) for _ in range(self.channels)])
-                for _ in range(self.num_components)
-            ])
+        # 2. Projection selection ('independent', 'shared_low_rank', 'fully_shared_low_rank')
+        self.proj_type = getattr(configs, 'proj_type', 'shared_low_rank')
+
+        if self.proj_type == 'independent':
+            if self.individual:
+                self.Linear_Components = nn.ModuleList([
+                    nn.ModuleList([nn.Linear(self.seq_len, self.pred_len) for _ in range(self.channels)])
+                    for _ in range(self.num_components)
+                ])
+            else:
+                self.Linear_Components = nn.ModuleList([
+                    nn.Linear(self.seq_len, self.pred_len)
+                    for _ in range(self.num_components)
+                ])
+        elif self.proj_type in ('shared_low_rank', 'fully_shared_low_rank'):
+            low_rank = getattr(configs, 'low_rank', 32)
+            proj_dropout = getattr(configs, 'proj_dropout', 0.0)
+            self.projection = SharedLowRankHorizonProjection(
+                num_components=self.num_components,
+                seq_len=self.seq_len,
+                pred_len=self.pred_len,
+                rank=low_rank,
+                individual=self.individual,
+                channels=self.channels,
+                share_encoder=(self.proj_type == 'fully_shared_low_rank'),
+                dropout=proj_dropout,
+            )
         else:
-            self.Linear_Components = nn.ModuleList([
-                nn.Linear(self.seq_len, self.pred_len)
-                for _ in range(self.num_components)
-            ])
+            raise ValueError(f"Unknown proj_type: {self.proj_type}")
 
         # 3. Reconstruction selection
         self.recon_type = getattr(configs, 'recon_type', 'horizon_weighted')
@@ -289,20 +241,24 @@ class Model(nn.Module):
         # x: [Batch, Input length, Channel]
         components = self.decomposition(x)
 
-        outputs = []
-        for k, comp in enumerate(components):
-            comp = comp.permute(0, 2, 1)  # [Batch, Channel, Seq_Len]
-            if self.individual:
-                out = torch.zeros(
-                    [comp.size(0), comp.size(1), self.pred_len],
-                    dtype=comp.dtype,
-                    device=comp.device
-                )
-                for i in range(self.channels):
-                    out[:, i, :] = self.Linear_Components[k][i](comp[:, i, :])
-            else:
-                out = self.Linear_Components[k](comp)
-            outputs.append(out)
+        # Projection step
+        if self.proj_type == 'independent':
+            outputs = []
+            for k, comp in enumerate(components):
+                comp_t = comp.permute(0, 2, 1)  # [Batch, Channel, Seq_Len]
+                if self.individual:
+                    out = torch.zeros(
+                        [comp_t.size(0), comp_t.size(1), self.pred_len],
+                        dtype=comp_t.dtype,
+                        device=comp_t.device
+                    )
+                    for i in range(self.channels):
+                        out[:, i, :] = self.Linear_Components[k][i](comp_t[:, i, :])
+                else:
+                    out = self.Linear_Components[k](comp_t)
+                outputs.append(out)
+        else:
+            outputs = self.projection(components)
 
         # Reconstruction step
         if self.recon_type == 'sum':
