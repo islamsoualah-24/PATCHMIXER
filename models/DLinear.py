@@ -1,4 +1,3 @@
-import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -70,120 +69,137 @@ class modwt_decomp(nn.Module):
         return components
 
 
+class CrossScaleInteraction(nn.Module):
+    """
+    Lightweight Cross-Scale Interaction Module (D_1 <-> D_2 <-> ... <-> A_J)
+    applied before forecasting projection.
+    Modes:
+      - 'mlp': Pointwise non-linear residual MLP across K scales at every step t
+      - 'gated_mix': Input-conditioned dynamic KxK mixing matrix from band energy/std
+      - 'attention': Lightweight cross-scale self-attention over the K scale tokens
+    All modes use zero-initialized residuals so training starts smoothly from identity.
+    """
+    def __init__(
+        self,
+        num_components,
+        seq_len,
+        mode='mlp',
+        hidden_mult=4,
+        attn_dim=32,
+        dropout=0.1,
+    ):
+        super(CrossScaleInteraction, self).__init__()
+        assert mode in ('mlp', 'gated_mix', 'attention'), f"Unknown cross-scale mode: {mode}"
+        self.num_components = num_components
+        self.seq_len = seq_len
+        self.mode = mode
+
+        if mode == 'mlp':
+            hidden_dim = max(8, num_components * hidden_mult)
+            self.norm = nn.LayerNorm(num_components)
+            self.mlp = nn.Sequential(
+                nn.Linear(num_components, hidden_dim),
+                nn.GELU(),
+                nn.Dropout(dropout),
+                nn.Linear(hidden_dim, num_components),
+            )
+            # Zero-init final projection -> exact identity at initialization
+            nn.init.zeros_(self.mlp[-1].weight)
+            nn.init.zeros_(self.mlp[-1].bias)
+
+        elif mode == 'gated_mix':
+            hidden_dim = max(16, num_components * hidden_mult)
+            # Input: [mean_abs, std] per band -> 2 * K features
+            self.gate_net = nn.Sequential(
+                nn.Linear(2 * num_components, hidden_dim),
+                nn.GELU(),
+                nn.Dropout(dropout),
+                nn.Linear(hidden_dim, num_components * num_components),
+            )
+            nn.init.zeros_(self.gate_net[-1].weight)
+            nn.init.zeros_(self.gate_net[-1].bias)
+
+        elif mode == 'attention':
+            self.attn_dim = attn_dim
+            self.q_proj = nn.Linear(seq_len, attn_dim, bias=False)
+            self.k_proj = nn.Linear(seq_len, attn_dim, bias=False)
+            self.dropout = nn.Dropout(dropout)
+            # Learnable per-scale residual gate initialized to 0
+            self.alpha = nn.Parameter(torch.zeros(1, num_components, 1))
+
+        self.last_interaction_matrix = None  # Stored for visualization/analysis
+
+    def forward(self, components):
+        # components: list of K tensors, each [B, L, C]
+        x = torch.stack(components, dim=-1)  # [B, L, C, K]
+        B, L, C, K = x.shape
+
+        if self.mode == 'mlp':
+            out = x + self.mlp(self.norm(x))
+
+        elif self.mode == 'gated_mix':
+            # Summarize band energy and dispersion along the lookback window
+            mean_abs = x.abs().mean(dim=1)                  # [B, C, K]
+            std = x.std(dim=1, unbiased=False)              # [B, C, K]
+            stats = torch.cat([mean_abs, std], dim=-1)      # [B, C, 2K]
+
+            # Dynamic residual mixing matrix in (-1, 1)
+            delta_m = torch.tanh(self.gate_net(stats)).view(B, C, K, K)
+            self.last_interaction_matrix = (
+                torch.eye(K, device=x.device).view(1, 1, K, K) + delta_m
+            ).detach()
+
+            # Cross-scale mixing: out[..., m] = x[..., m] + sum_k x[..., k] * delta_m[..., k, m]
+            delta = torch.einsum('blck,bckm->blcm', x, delta_m)
+            out = x + delta
+
+        elif self.mode == 'attention':
+            # Treat K wavelet components as K tokens of length L
+            c = x.permute(0, 2, 3, 1).reshape(B * C, K, L)  # [B*C, K, L]
+
+            # Standardize each scale along time so A_J does not dominate dot products
+            c_mean = c.mean(dim=-1, keepdim=True)
+            c_std = c.std(dim=-1, keepdim=True, unbiased=False) + 1e-5
+            c_norm = (c - c_mean) / c_std
+
+            q = self.q_proj(c_norm)  # [B*C, K, d]
+            k = self.k_proj(c_norm)  # [B*C, K, d]
+
+            attn_scores = torch.matmul(q, k.transpose(-1, -2)) / (self.attn_dim ** 0.5)
+            attn_weights = F.softmax(attn_scores, dim=-1)   # [B*C, K, K]
+            self.last_interaction_matrix = attn_weights.view(B, C, K, K).detach()
+            attn_weights = self.dropout(attn_weights)
+
+            # Mix normalized waveforms, rescale back, and add with zero-init gate
+            mixed_norm = torch.matmul(attn_weights, c_norm) # [B*C, K, L]
+            mixed = mixed_norm * c_std
+            c_out = c + self.alpha * mixed
+            out = c_out.view(B, C, K, L).permute(0, 3, 1, 2)  # [B, L, C, K]
+
+        return list(out.unbind(dim=-1))
+
+
 class HorizonWeightedReconstruction(nn.Module):
     """
-    Static horizon-dependent weighted reconstruction (previous baseline):
+    Horizon-dependent weighted reconstruction:
     Y_hat[:, :, h] = sum_k (w_{k, h} * Y_hat_k[:, :, h])
     """
     def __init__(self, num_components, pred_len):
         super(HorizonWeightedReconstruction, self).__init__()
+        # Shape: [K, 1, 1, pred_len] initialized to 1.0 (starts as exact summation)
         self.weights = nn.Parameter(torch.ones(num_components, 1, 1, pred_len))
 
-    def forward(self, outputs, components=None):
+    def forward(self, outputs):
         # outputs: list of K tensors, each of shape [Batch, Channel, Pred_Len]
         stacked = torch.stack(outputs, dim=0)  # [K, Batch, Channel, Pred_Len]
         reconstructed = (stacked * self.weights).sum(dim=0)  # [Batch, Channel, Pred_Len]
         return reconstructed
 
 
-class HorizonDependentGatingModule(nn.Module):
-    """
-    Input-Conditioned Horizon-Dependent Gating Module.
-    Dynamically generates per-window, per-channel, per-horizon component weights
-    Gamma(X) of shape [B, C, K, H] conditioned on multi-scale input statistics.
-    """
-    def __init__(
-        self,
-        num_components,
-        pred_len,
-        hidden_dim=32,
-        horizon_rank=8,
-        gate_mode='sigmoid',
-        dropout=0.1,
-    ):
-        super(HorizonDependentGatingModule, self).__init__()
-        assert gate_mode in ('sigmoid', 'softmax'), "gate_mode must be 'sigmoid' or 'softmax'"
-
-        self.num_components = num_components
-        self.pred_len = pred_len
-        self.horizon_rank = min(horizon_rank, pred_len)
-        self.gate_mode = gate_mode
-
-        # 3 shift-invariant descriptors per wavelet component:
-        # [global_std, recent_std, local_drift]
-        in_dim = 3 * num_components
-
-        self.context_net = nn.Sequential(
-            nn.LayerNorm(in_dim),
-            nn.Linear(in_dim, hidden_dim),
-            nn.GELU(),
-            nn.Dropout(dropout),
-            nn.Linear(hidden_dim, num_components * self.horizon_rank),
-        )
-
-        # Zero-init final projection so gates start at exact 1.0 (unweighted MODWT sum)
-        nn.init.zeros_(self.context_net[-1].weight)
-        nn.init.zeros_(self.context_net[-1].bias)
-
-        # Learnable smooth horizon basis initialized with cosine modes over t in [0, 1]
-        t = torch.linspace(0.0, 1.0, pred_len)
-        cos_basis = torch.stack(
-            [torch.cos(r * math.pi * t) for r in range(self.horizon_rank)], dim=0
-        )  # [R, H]
-        self.horizon_basis = nn.Parameter(cos_basis)
-
-        # Optional static horizon prior bias (starts at 0.0 -> gate = 1.0)
-        self.static_logits = nn.Parameter(torch.zeros(1, 1, num_components, pred_len))
-
-    def _extract_input_descriptors(self, components):
-        # components: list of K tensors, each [B, L, C]
-        # Stack to [B, C, K, L]
-        comp_stack = torch.stack(components, dim=2).permute(0, 3, 2, 1)
-        L = comp_stack.size(-1)
-        q = max(1, L // 4)
-
-        global_std = comp_stack.std(dim=-1, unbiased=False)                          # [B, C, K]
-        recent_std = comp_stack[..., -q:].std(dim=-1, unbiased=False)                # [B, C, K]
-        local_drift = comp_stack[..., -q:].mean(dim=-1) - comp_stack[..., :q].mean(dim=-1)  # [B, C, K]
-
-        feats = torch.cat([global_std, recent_std, local_drift], dim=-1)             # [B, C, 3*K]
-        return feats
-
-    def compute_gates(self, components):
-        """
-        Computes dynamic gates Gamma(X) of shape [B, C, K, H].
-        Can also be called directly during evaluation to visualize learned gates.
-        """
-        feats = self._extract_input_descriptors(components)                          # [B, C, 3*K]
-        B, C, _ = feats.shape
-
-        # Dynamic basis coefficients: [B, C, K, R]
-        coeffs = self.context_net(feats).view(B, C, self.num_components, self.horizon_rank)
-
-        # Project to horizon axis: [B, C, K, H]
-        dynamic_logits = torch.einsum('bckr,rh->bckh', coeffs, self.horizon_basis)
-        logits = self.static_logits + dynamic_logits
-
-        if self.gate_mode == 'sigmoid':
-            # Bounded in (0, 2), exact 1.0 at initialization
-            gates = 2.0 * torch.sigmoid(logits)
-        else:
-            # Competitive weighting across K components, mean = 1.0 at initialization
-            gates = self.num_components * F.softmax(logits, dim=2)
-
-        return gates
-
-    def forward(self, outputs, components):
-        # outputs: list of K tensors, each [B, C, H]
-        gates = self.compute_gates(components)                                       # [B, C, K, H]
-        stacked_out = torch.stack(outputs, dim=2)                                    # [B, C, K, H]
-        reconstructed = (stacked_out * gates).sum(dim=2)                             # [B, C, H]
-        return reconstructed
-
-
 class Model(nn.Module):
     """
-    HAWL (Horizon-Aware Wavelet Linear) with modular Decomposition and Reconstruction
+    HAWL (Horizon-Aware Wavelet Linear) with modular Decomposition,
+    Cross-Scale Interaction, and Reconstruction
     """
     def __init__(self, configs):
         super(Model, self).__init__()
@@ -206,7 +222,21 @@ class Model(nn.Module):
         else:
             raise ValueError(f"Unknown decomp_type: {self.decomp_type}")
 
-        # 2. Linear projection heads per component
+        # 2. Optional lightweight cross-scale interaction (D1 <-> D2 <-> ... <-> AJ)
+        self.cross_scale_type = getattr(configs, 'cross_scale_type', 'none')
+        if self.cross_scale_type == 'none':
+            self.cross_scale = None
+        else:
+            self.cross_scale = CrossScaleInteraction(
+                num_components=self.num_components,
+                seq_len=self.seq_len,
+                mode=self.cross_scale_type,
+                hidden_mult=getattr(configs, 'cross_scale_hidden_mult', 4),
+                attn_dim=getattr(configs, 'cross_scale_attn_dim', 32),
+                dropout=getattr(configs, 'cross_scale_dropout', 0.1),
+            )
+
+        # 3. Linear projection heads per component
         if self.individual:
             self.Linear_Components = nn.ModuleList([
                 nn.ModuleList([nn.Linear(self.seq_len, self.pred_len) for _ in range(self.channels)])
@@ -218,32 +248,23 @@ class Model(nn.Module):
                 for _ in range(self.num_components)
             ])
 
-        # 3. Reconstruction selection
-        self.recon_type = getattr(configs, 'recon_type', 'input_gated')
+        # 4. Reconstruction selection
+        self.recon_type = getattr(configs, 'recon_type', 'horizon_weighted')
 
         if self.recon_type == 'sum':
             self.reconstruction = None
         elif self.recon_type == 'horizon_weighted':
             self.reconstruction = HorizonWeightedReconstruction(self.num_components, self.pred_len)
-        elif self.recon_type == 'input_gated':
-            gate_hidden = getattr(configs, 'gate_hidden_dim', 32)
-            gate_rank = getattr(configs, 'gate_horizon_rank', 8)
-            gate_mode = getattr(configs, 'gate_mode', 'sigmoid')
-            gate_dropout = getattr(configs, 'gate_dropout', 0.1)
-            self.reconstruction = HorizonDependentGatingModule(
-                num_components=self.num_components,
-                pred_len=self.pred_len,
-                hidden_dim=gate_hidden,
-                horizon_rank=gate_rank,
-                gate_mode=gate_mode,
-                dropout=gate_dropout,
-            )
         else:
             raise ValueError(f"Unknown recon_type: {self.recon_type}")
 
     def forward(self, x):
         # x: [Batch, Input length, Channel]
         components = self.decomposition(x)
+
+        # Cross-scale interaction before projection
+        if self.cross_scale is not None:
+            components = self.cross_scale(components)
 
         outputs = []
         for k, comp in enumerate(components):
@@ -263,9 +284,7 @@ class Model(nn.Module):
         # Reconstruction step
         if self.recon_type == 'sum':
             x = torch.stack(outputs, dim=0).sum(dim=0)
-        elif self.recon_type == 'horizon_weighted':
-            x = self.reconstruction(outputs)
         else:
-            x = self.reconstruction(outputs, components)
+            x = self.reconstruction(outputs)
 
         return x.permute(0, 2, 1)  # [Batch, Output length, Channel]
