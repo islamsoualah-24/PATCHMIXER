@@ -69,116 +69,6 @@ class modwt_decomp(nn.Module):
         return components
 
 
-class CrossScaleInteraction(nn.Module):
-    """
-    Lightweight Cross-Scale Interaction Module (D_1 <-> D_2 <-> ... <-> A_J)
-    applied before forecasting projection.
-    Modes:
-      - 'mlp': Pointwise non-linear residual MLP across K scales at every step t
-      - 'gated_mix': Input-conditioned dynamic KxK mixing matrix from band energy/std
-      - 'attention': Lightweight cross-scale self-attention over the K scale tokens
-    All modes use zero-initialized residuals so training starts smoothly from identity.
-    """
-    def __init__(
-        self,
-        num_components,
-        seq_len,
-        mode='mlp',
-        hidden_mult=4,
-        attn_dim=32,
-        dropout=0.1,
-    ):
-        super(CrossScaleInteraction, self).__init__()
-        assert mode in ('mlp', 'gated_mix', 'attention'), f"Unknown cross-scale mode: {mode}"
-        self.num_components = num_components
-        self.seq_len = seq_len
-        self.mode = mode
-
-        if mode == 'mlp':
-            hidden_dim = max(8, num_components * hidden_mult)
-            self.norm = nn.LayerNorm(num_components)
-            self.mlp = nn.Sequential(
-                nn.Linear(num_components, hidden_dim),
-                nn.GELU(),
-                nn.Dropout(dropout),
-                nn.Linear(hidden_dim, num_components),
-            )
-            # Zero-init final projection -> exact identity at initialization
-            nn.init.zeros_(self.mlp[-1].weight)
-            nn.init.zeros_(self.mlp[-1].bias)
-
-        elif mode == 'gated_mix':
-            hidden_dim = max(16, num_components * hidden_mult)
-            # Input: [mean_abs, std] per band -> 2 * K features
-            self.gate_net = nn.Sequential(
-                nn.Linear(2 * num_components, hidden_dim),
-                nn.GELU(),
-                nn.Dropout(dropout),
-                nn.Linear(hidden_dim, num_components * num_components),
-            )
-            nn.init.zeros_(self.gate_net[-1].weight)
-            nn.init.zeros_(self.gate_net[-1].bias)
-
-        elif mode == 'attention':
-            self.attn_dim = attn_dim
-            self.q_proj = nn.Linear(seq_len, attn_dim, bias=False)
-            self.k_proj = nn.Linear(seq_len, attn_dim, bias=False)
-            self.dropout = nn.Dropout(dropout)
-            # Learnable per-scale residual gate initialized to 0
-            self.alpha = nn.Parameter(torch.zeros(1, num_components, 1))
-
-        self.last_interaction_matrix = None  # Stored for visualization/analysis
-
-    def forward(self, components):
-        # components: list of K tensors, each [B, L, C]
-        x = torch.stack(components, dim=-1)  # [B, L, C, K]
-        B, L, C, K = x.shape
-
-        if self.mode == 'mlp':
-            out = x + self.mlp(self.norm(x))
-
-        elif self.mode == 'gated_mix':
-            # Summarize band energy and dispersion along the lookback window
-            mean_abs = x.abs().mean(dim=1)                  # [B, C, K]
-            std = x.std(dim=1, unbiased=False)              # [B, C, K]
-            stats = torch.cat([mean_abs, std], dim=-1)      # [B, C, 2K]
-
-            # Dynamic residual mixing matrix in (-1, 1)
-            delta_m = torch.tanh(self.gate_net(stats)).view(B, C, K, K)
-            self.last_interaction_matrix = (
-                torch.eye(K, device=x.device).view(1, 1, K, K) + delta_m
-            ).detach()
-
-            # Cross-scale mixing: out[..., m] = x[..., m] + sum_k x[..., k] * delta_m[..., k, m]
-            delta = torch.einsum('blck,bckm->blcm', x, delta_m)
-            out = x + delta
-
-        elif self.mode == 'attention':
-            # Treat K wavelet components as K tokens of length L
-            c = x.permute(0, 2, 3, 1).reshape(B * C, K, L)  # [B*C, K, L]
-
-            # Standardize each scale along time so A_J does not dominate dot products
-            c_mean = c.mean(dim=-1, keepdim=True)
-            c_std = c.std(dim=-1, keepdim=True, unbiased=False) + 1e-5
-            c_norm = (c - c_mean) / c_std
-
-            q = self.q_proj(c_norm)  # [B*C, K, d]
-            k = self.k_proj(c_norm)  # [B*C, K, d]
-
-            attn_scores = torch.matmul(q, k.transpose(-1, -2)) / (self.attn_dim ** 0.5)
-            attn_weights = F.softmax(attn_scores, dim=-1)   # [B*C, K, K]
-            self.last_interaction_matrix = attn_weights.view(B, C, K, K).detach()
-            attn_weights = self.dropout(attn_weights)
-
-            # Mix normalized waveforms, rescale back, and add with zero-init gate
-            mixed_norm = torch.matmul(attn_weights, c_norm) # [B*C, K, L]
-            mixed = mixed_norm * c_std
-            c_out = c + self.alpha * mixed
-            out = c_out.view(B, C, K, L).permute(0, 3, 1, 2)  # [B, L, C, K]
-
-        return list(out.unbind(dim=-1))
-
-
 class HorizonWeightedReconstruction(nn.Module):
     """
     Horizon-dependent weighted reconstruction:
@@ -198,8 +88,7 @@ class HorizonWeightedReconstruction(nn.Module):
 
 class Model(nn.Module):
     """
-    HAWL (Horizon-Aware Wavelet Linear) with modular Decomposition,
-    Cross-Scale Interaction, and Reconstruction
+    Decomposition-Linear with modular Decomposition and Reconstruction
     """
     def __init__(self, configs):
         super(Model, self).__init__()
@@ -222,21 +111,7 @@ class Model(nn.Module):
         else:
             raise ValueError(f"Unknown decomp_type: {self.decomp_type}")
 
-        # 2. Optional lightweight cross-scale interaction (D1 <-> D2 <-> ... <-> AJ)
-        self.cross_scale_type = getattr(configs, 'cross_scale_type', 'none')
-        if self.cross_scale_type == 'none':
-            self.cross_scale = None
-        else:
-            self.cross_scale = CrossScaleInteraction(
-                num_components=self.num_components,
-                seq_len=self.seq_len,
-                mode=self.cross_scale_type,
-                hidden_mult=getattr(configs, 'cross_scale_hidden_mult', 4),
-                attn_dim=getattr(configs, 'cross_scale_attn_dim', 32),
-                dropout=getattr(configs, 'cross_scale_dropout', 0.1),
-            )
-
-        # 3. Linear projection heads per component
+        # 2. Linear projection heads per component
         if self.individual:
             self.Linear_Components = nn.ModuleList([
                 nn.ModuleList([nn.Linear(self.seq_len, self.pred_len) for _ in range(self.channels)])
@@ -248,7 +123,7 @@ class Model(nn.Module):
                 for _ in range(self.num_components)
             ])
 
-        # 4. Reconstruction selection
+        # 3. Reconstruction selection
         self.recon_type = getattr(configs, 'recon_type', 'horizon_weighted')
 
         if self.recon_type == 'sum':
@@ -261,10 +136,6 @@ class Model(nn.Module):
     def forward(self, x):
         # x: [Batch, Input length, Channel]
         components = self.decomposition(x)
-
-        # Cross-scale interaction before projection
-        if self.cross_scale is not None:
-            components = self.cross_scale(components)
 
         outputs = []
         for k, comp in enumerate(components):
